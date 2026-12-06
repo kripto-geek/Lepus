@@ -1,6 +1,12 @@
+"""Database models and helpers for Lepus.
+
+SQLite is the single source of truth for findings. CSV files remain as
+human-friendly exports, but no module depends on another module's CSV side
+effect any more.
+"""
+
 import os
-from sqlalchemy.orm import sessionmaker, scoped_session
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, scoped_session, declarative_base
 from sqlalchemy import Column, String, Integer, Boolean, create_engine
 
 Base = declarative_base()
@@ -104,6 +110,10 @@ class Vulnerability(Base):
     domain = Column(String(100), primary_key=True)
     url = Column(String(200), primary_key=True)
     timestamp = Column(Integer, nullable=False)
+    # Added in 3.7.0 - additive migration keeps 3.6.x databases working.
+    severity = Column(String(30), nullable=False, default="unknown")
+    template_id = Column(String(100), nullable=False, default="")
+    cve = Column(String(50), nullable=False, default="")
 
 
 class ScanSnapshot(Base):
@@ -116,8 +126,30 @@ class ScanSnapshot(Base):
     takeover_count = Column(Integer, default=0)
 
 
+class ScanFinding(Base):
+    """One finding observed during one scan - powers real set-based diffs."""
+
+    __tablename__ = "scan_findings"
+    domain = Column(String(100), primary_key=True)
+    scan_timestamp = Column(Integer, primary_key=True)
+    kind = Column(String(30), primary_key=True)
+    value = Column(String(1000), primary_key=True)
+
+
 engine = None
 Session = None
+
+
+def _add_column_if_missing(target_engine, table_name, column_name, column_ddl):
+    """Additively migrate an existing database without touching existing rows."""
+    with target_engine.begin() as connection:
+        columns = {row[1] for row in connection.exec_driver_sql(
+            f"PRAGMA table_info({table_name})"
+        )}
+        if column_name not in columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_ddl}"
+            )
 
 
 def init():
@@ -127,6 +159,9 @@ def init():
 
     engine = create_engine("sqlite:///lepusdb.sqlite", pool_pre_ping=True)
     Base.metadata.create_all(engine)
+    _add_column_if_missing(engine, "vulnerabilities", "severity", "VARCHAR(30) DEFAULT 'unknown' NOT NULL")
+    _add_column_if_missing(engine, "vulnerabilities", "template_id", "VARCHAR(100) DEFAULT '' NOT NULL")
+    _add_column_if_missing(engine, "vulnerabilities", "cve", "VARCHAR(50) DEFAULT '' NOT NULL")
     Base.metadata.bind = engine
     Session = scoped_session(sessionmaker(bind=engine))
     return Session()
@@ -136,19 +171,31 @@ def get_session():
     return Session()
 
 
+def normalize_subdomain(hostname, domain):
+    """Return the subdomain prefix stored in the DB for a full hostname."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not host or host == "@" or host == domain:
+        return ""
+    suffix = "." + domain
+    if domain and host.endswith(suffix):
+        return host[:-len(suffix)]
+    return host
+
+
+def full_hostname(subdomain, domain):
+    """Inverse of normalize_subdomain, used by reports."""
+    if not subdomain or subdomain == "@":
+        return domain
+    if subdomain.endswith("." + domain):
+        return subdomain
+    return f"{subdomain}.{domain}"
+
+
 def getResolvedSubdomains(db, domain):
-    subdomains = []
-    for r in (
-        db.query(Resolution)
-        .filter(Resolution.domain == domain, Resolution.isWildcard == False)
-        .all()
-    ):
-        if r.subdomain and not r.subdomain.isspace():
-            if r.subdomain == "@":
-                subdomains.append(r.domain)
-            else:
-                subdomains.append(f"{r.subdomain}.{domain}")
-    return subdomains
+    return [full_hostname(r.subdomain, domain) for r in db.query(Resolution).filter(
+        Resolution.domain == domain, Resolution.isWildcard == False  # noqa: E712
+    ).all()]
 
 
 def getAllFindings(db, domain):
@@ -166,53 +213,60 @@ def getAllFindings(db, domain):
     }
 
     for r in db.query(Resolution).filter(Resolution.domain == domain).all():
-        full_subdomain = r.subdomain + "." + domain
-        findings["resolved_subdomains"].append(
-            {
-                "subdomain": full_subdomain,
-                "address": r.address,
-                "isWildcard": r.isWildcard,
-                "source": r.source,
-            }
-        )
+        findings["resolved_subdomains"].append({
+            "subdomain": full_hostname(r.subdomain, domain),
+            "address": r.address,
+            "isWildcard": r.isWildcard,
+            "source": r.source,
+        })
 
     for u in db.query(Unresolved).filter(Unresolved.domain == domain).all():
-        findings["unresolved_subdomains"].append({"subdomain": u.subdomain})
+        findings["unresolved_subdomains"].append({
+            "subdomain": full_hostname(u.subdomain, domain),
+        })
 
     for op in db.query(OpenPort).filter(OpenPort.domain == domain).all():
-        findings["open_ports"].append(
-            {"address": op.address, "port": op.port, "isSSL": op.isSSL}
-        )
+        findings["open_ports"].append({
+            "address": op.address, "port": op.port, "isSSL": op.isSSL,
+        })
 
     for a in db.query(ASN).filter(ASN.domain == domain).all():
-        findings["asns"].append(
-            {"id": a.id, "prefix": a.prefix, "description": a.description}
-        )
+        findings["asns"].append({
+            "id": a.id, "prefix": a.prefix, "description": a.description,
+        })
 
     for n in db.query(Network).filter(Network.domain == domain).all():
-        findings["networks"].append(
-            {"cidr": n.cidr, "identifier": n.identifier, "country": n.country}
-        )
+        findings["networks"].append({
+            "cidr": n.cidr, "identifier": n.identifier, "country": n.country,
+        })
 
     for t in db.query(Takeover).filter(Takeover.domain == domain).all():
-        findings["takeovers"].append(
-            {"subdomain": t.subdomain, "provider": t.provider, "signature": t.signature}
-        )
+        findings["takeovers"].append({
+            "subdomain": full_hostname(t.subdomain, domain),
+            "provider": t.provider, "signature": t.signature,
+        })
 
     for tech in db.query(Technology).filter(Technology.domain == domain).all():
-        findings["technologies"].append(
-            {"subdomain": tech.subdomain, "technology": tech.technology}
-        )
+        findings["technologies"].append({
+            "subdomain": full_hostname(tech.subdomain, domain),
+            "technology": tech.technology,
+        })
 
     for sf in db.query(SensitiveFile).filter(SensitiveFile.domain == domain).all():
-        findings["sensitive_files"].append({"subdomain": sf.subdomain, "url": sf.url})
+        findings["sensitive_files"].append({
+            "subdomain": full_hostname(sf.subdomain, domain), "url": sf.url,
+        })
 
     for vuln in db.query(Vulnerability).filter(Vulnerability.domain == domain).all():
-        findings["vulnerabilities"].append(
-            {"subdomain": vuln.subdomain, "url": vuln.url}
-        )
+        findings["vulnerabilities"].append({
+            "subdomain": full_hostname(vuln.subdomain, domain),
+            "url": vuln.url,
+            "severity": vuln.severity or "unknown",
+            "template_id": vuln.template_id or "",
+            "cve": vuln.cve or "",
+        })
 
     for u in db.query(URL).filter(URL.domain == domain).all():
-        findings["urls"].append({"url": u.url})
+        findings["urls"].append({"url": u.url, "domain": u.domain})
 
     return findings

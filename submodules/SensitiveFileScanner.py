@@ -5,6 +5,8 @@ import asyncio
 import utilities.DatabaseHelpers
 import os
 import csv
+import time
+from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 # List of sensitive file paths to check for
@@ -174,6 +176,21 @@ async def init(db, domain):
         found_files = await main_scanner(domain, live_subdomains, pbar)
 
     if found_files:
+        timestamp = int(time.time())
+        for url in found_files:
+            hostname = urlparse(url if "://" in url else f"https://{url}").hostname or ""
+            db.add(utilities.DatabaseHelpers.SensitiveFile(
+                domain=domain,
+                subdomain=utilities.DatabaseHelpers.normalize_subdomain(hostname, domain),
+                url=url[:200],
+                timestamp=timestamp,
+            ))
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            print(colored("  \\__ Could not persist sensitive files to the database.", "red"))
+
         findings_dir = os.path.join("findings", domain)
         os.makedirs(findings_dir, exist_ok=True)
         csv_path = os.path.join(findings_dir, "sensitive_files.csv")

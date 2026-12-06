@@ -26,7 +26,8 @@ def init(domain):
         if response.status_code == 200:
             data = response.json()
             for result in data.get("result", {}).get("hits", []):
-                C.extend(findall(rf'([\w\d][\w\d\-\.]*\.{domain.replace(".", "\\.")})', str(result)))
+                pattern = r"([\w\d][\w\d\-\.]*\." + domain.replace(".", r"\.") + r")"
+                C.extend(findall(pattern, str(result)))
             print(f"  \\__ {colored('Subdomains found', 'green')}: {len(set(C))}")
         else:
             print(f"  \\__ {colored('Error', 'red')}: {response.status_code}")

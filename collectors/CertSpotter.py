@@ -1,66 +1,97 @@
+"""CertSpotter collector: JSON parsing, pagination and rate-limit handling."""
+
+import json
+import re
+import time
+
 import requests
-from re import findall
 from termcolor import colored
 
+BASE_URL = "https://api.certspotter.com"
+HEADERS = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"}
+MAX_ATTEMPTS = 3
 
-def parseResponse(response, domain):
-    hostnameRegex = r"([\w\d][\w\d\-\.]*\.{0})".format(domain.replace(".", r"\."))
-    hosts = findall(hostnameRegex, response)
-    return [host.lstrip(".") for host in hosts]
+
+def parseResponse(payload, domain):
+    """Return DNS names from CertSpotter's JSON (no regex over raw JSON)."""
+    if isinstance(payload, (str, bytes)):
+        try:
+            payload = json.loads(payload)
+        except (ValueError, TypeError):
+            return []
+    if not isinstance(payload, list):
+        return []
+
+    hosts = set()
+    suffix = "." + domain.lower().rstrip(".")
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        for name in entry.get("dns_names") or []:
+            host = str(name).strip().lower().rstrip(".")
+            if host.startswith("*."):
+                host = host[2:]
+            if host and (host == domain or host.endswith(suffix)) and " " not in host:
+                hosts.add(host)
+    return sorted(hosts)
+
+
+def _next_link(header):
+    match = re.search(r"<([^>]+)>\s*;\s*rel=\"?next\"?", header or "", re.IGNORECASE)
+    return match.group(1) if match else None
 
 
 def init(domain):
-    CS = []
-
     print(colored("[*]-Searching CertSpotter...", "yellow"))
+    hosts = set()
+    next_url = (
+        f"{BASE_URL}/v1/issuances?domain={domain}"
+        "&include_subdomains=true&expand=dns_names"
+    )
+    seen = set()
 
-    base_url = "https://api.certspotter.com"
-    next_link = "/v1/issuances?domain={0}&include_subdomains=true&expand=dns_names".format(domain)
-    headers = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"}
-
-    while next_link:
-        try:
-            # The Link header returns an absolute URL; only prefix when it is a relative path
-            if next_link.startswith("http://") or next_link.startswith("https://"):
-                request_url = next_link
-            else:
-                request_url = base_url + next_link
-
-            response = requests.get(request_url, headers=headers, timeout=10)
-
-            if response.status_code == 429:
-                if CS:
-                    break
-                print("  \\__", colored("Search rate limit exceeded.", "red"))
-                return []
-
-            if response.status_code != 200:
-                print("  \\__ {0}: {1}".format(colored("Error", "red"), response.status_code))
-                return []
-
-            CS += parseResponse(response.text, domain)
-
+    while next_url and next_url not in seen:
+        seen.add(next_url)
+        response = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                link_header = response.headers.get("Link", "")
-                if ";" in link_header:
-                    next_link = link_header.split(";")[0].strip()
-                    if next_link.startswith("<") and next_link.endswith(">"):
-                        next_link = next_link[1:-1]
-                    else:
-                        break
-                else:
-                    break
-            except (KeyError, IndexError):
+                response = requests.get(next_url, headers=HEADERS, timeout=15)
+            except requests.exceptions.RequestException as exc:
+                print(colored(f"  \\__ Request failed ({type(exc).__name__})", "red"))
+                return sorted(hosts)
+
+            if response.status_code == 200:
                 break
+            if response.status_code == 429:
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(2 ** attempt)
+                    continue
+                print(colored(
+                    f"  \\__ Rate limited after {len(hosts)} names; use a CertSpotter API key.",
+                    "red",
+                ))
+                return sorted(hosts)
+            if response.status_code == 404:
+                if hosts:
+                    print(colored(
+                        f"  \\__ Pagination stopped at HTTP 404 after {len(hosts)} names.", "yellow"
+                    ))
+                    return sorted(hosts)
+                print(colored("  \\__ CertSpotter API returned 404 (endpoint changed or domain not indexed).", "red"))
+                return sorted(hosts)
+            print(colored(f"  \\__ Error: HTTP {response.status_code}", "red"))
+            return sorted(hosts)
 
-        except requests.exceptions.RequestException as err:
-            print("  \\__", colored(err, "red"))
-            return []
+        if response is None or response.status_code != 200:
+            return sorted(hosts)
 
-        except Exception:
-            print("  \\__", colored("Something went wrong!", "red"))
-            return []
+        try:
+            hosts.update(parseResponse(response.json(), domain))
+        except ValueError:
+            print(colored("  \\__ Error: invalid API response", "red"))
+            return sorted(hosts)
 
-    CS = set(CS)
-    print("  \\__ {0}: {1}".format(colored("Subdomains found", "cyan"), colored(len(CS), "yellow")))
-    return CS
+        next_url = _next_link(response.headers.get("Link", ""))
+
+    print(colored(f"  \\__ Subdomains found: {len(hosts)}", "cyan"))
+    return sorted(hosts)

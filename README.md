@@ -1,6 +1,6 @@
 [![GitHub License](https://img.shields.io/badge/License-BSD%203--Clause-informational.svg)](https://github.com/GKNSB/Lepus/blob/master/LICENSE)
-[![GitHub Python](https://img.shields.io/badge/Python-%3E=%203.8-informational.svg)](https://www.python.org/)
-[![GitHub Version](https://img.shields.io/badge/Version-3.6.1-green.svg)](https://github.com/GKNSB/Lepus)
+[![GitHub Python](https://img.shields.io/badge/Python-%3E=%203.10-informational.svg)](https://www.python.org/)
+[![GitHub Version](https://img.shields.io/badge/Version-3.7.0-green.svg)](https://github.com/GKNSB/Lepus)
 
 # Lepus - The Ultimate Reconnaissance Tool
 
@@ -11,6 +11,17 @@
 ```
 lepus.py example.com
 ```
+
+### What's new in v3.7.0
+
+- Findings now live in SQLite first; technologies, sensitive files and Nuclei vulnerabilities are stored, not just written to CSV.
+- `--diff` compares the actual hostnames/ports/takeovers between scans (new and lost), not just counts.
+- Collector timeouts use daemon threads, so a hung source can no longer keep the process alive.
+- Notifications send an end-of-scan summary and support environment variables (`LEPUS_SLACK_TOKEN`, `LEPUS_SLACK_CHANNEL`, `LEPUS_TELEGRAM_TOKEN`, `LEPUS_TELEGRAM_CHAT`); use `--no-notify` to opt out.
+- `--tools-check` shows which external tools are installed and which features they enable.
+- Collector summary reports `OK` / `PARTIAL` / `SKIP` / `RATE` / `TIME` / `ERROR` with a reason, so a `0` caused by a missing API key is no longer confused with an empty result. Add keys to `config.ini` (or `~/.config/amass/config.yaml` for Amass) to enable the credentialed sources.
+- New self-contained HTML report dashboard with risk posture, summary cards, live table filtering (`/` to focus) and a linked Markdown threat report.
+- pytest + ruff test suite and CI on Python 3.10-3.12.
 
 ## Summary
 * [Enumeration modes](#Enumeration-modes)
@@ -310,6 +321,10 @@ When used with `--diff`, only changes are included in the notification message.
 ## Reporting
 
 Lepus can generate comprehensive reports of its findings in various formats.
+The HTML report is a self-contained dashboard (no external assets) with a risk
+posture score, summary cards, per-section navigation, live table filtering
+(press `/` to focus the filter), severity chips and a link to the Markdown
+threat report when `--intelligence` was used.
 
 ### JSON Report
 Generates a JSON report containing all the findings from the enumeration and analysis process.
@@ -331,31 +346,33 @@ lepus.py --html-report example.com
 
 ## Installation
 
-1. Normal installation:
+Python 3.10 or newer is required.
+
+1. Editable install from a clone (recommended for development):
 
 	```
-	$ python3.7 -m pip install -r requirements.txt
+	python3 -m venv .venv
+	source .venv/bin/activate
+	python -m pip install -e ".[dev]"
+	lepus --version
 	```
 
-2. Preferably install in a virtualenv:
+2. Plain install:
 
 	```
-	$ pyenv virtualenv 3.7.4 lepus
-	$ pyenv activate lepus
-	$ pip install -r requirements.txt
+	python3 -m pip install -r requirements.txt
+	python3 lepus.py example.com
 	```
 
-3. Installing latest python on debian:
+3. Development checks:
 
 	```
-	$ apt install build-essential zlib1g-dev libncurses5-dev libgdbm-dev libnss3-dev libssl-dev libreadline-dev libffi-dev libsqlite3-dev wget
-	$ curl -O https://www.python.org/ftp/python/3.7.4/Python-3.7.4.tar.xz
-	$ tar -xf Python-3.7.4.tar.xz
-	$ cd Python-3.7.4
-	$ ./configure --enable-optimizations --enable-loadable-sqlite-extensions
-	$ make
-	$ make altinstall
+	python -m pytest
+	python -m ruff check .
 	```
+
+External tools (`nuclei`, `ffuf`, `subfinder`, `amass`, `httpx`) are optional.
+Run `lepus example.com --tools-check` to see which ones are available.
 
 
 ## Arguments
@@ -365,10 +382,11 @@ usage: lepus.py [-h] [-w WORDLIST] [-hw] [-t THREADS] [-nc] [-zt]
                 [--permutate] [-pw PERMUTATION_WORDLIST] [--reverse] [-ripe]
                 [-r RANGES] [-or] [--portscan] [-p PORTS] [--takeover]
                 [--tech-profile] [--vuln-scan] [--interesting]
-                [--sensitive-scan] [--dir-brute] [--intelligence]
+                [--sensitive-scan] [--dir-brute] [--intelligence] [--nuclei-timeout]
                 [--markovify] [-ms MARKOV_STATE] [-ml MARKOV_LENGTH]
                 [-mq MARKOV_QUANTITY] [-f] [--json-report] [--html-report]
-                [--diff] [--telegram-token TELEGRAM_TOKEN]
+                [--diff] [--tools-check] [--no-notify]
+                [--telegram-token TELEGRAM_TOKEN]
                 [--telegram-chat TELEGRAM_CHAT_ID]
                 [--slack-token SLACK_TOKEN]
                 [--slack-channel SLACK_CHANNEL] [-v]
@@ -411,6 +429,8 @@ options:
                         overs
   --tech-profile        perform technology profiling on resolved domains
   --vuln-scan           perform vulnerability scanning on resolved domains
+  --nuclei-timeout NUCLEI_TIMEOUT
+                        Nuclei timeout in seconds [default: 600]
   --interesting         detect interesting subdomains
   --sensitive-scan      scan for sensitive files
   --dir-brute           perform directory and file brute-forcing
@@ -428,14 +448,16 @@ options:
   --json-report         generate JSON report
   --html-report         generate HTML report
   --diff                show changes compared to previous scan
+  --tools-check         list external tools and exit
+  --no-notify           suppress end-of-scan notifications
   --telegram-token TELEGRAM_TOKEN
-                        Telegram bot token for notifications
+                        Telegram bot token (or LEPUS_TELEGRAM_TOKEN)
   --telegram-chat TELEGRAM_CHAT_ID
-                        Telegram chat ID for notifications
+                        Telegram chat ID (or LEPUS_TELEGRAM_CHAT)
   --slack-token SLACK_TOKEN
-                        Slack API token for notifications
+                        Slack bot token (or LEPUS_SLACK_TOKEN)
   --slack-channel SLACK_CHANNEL
-                        Slack channel for notifications
+                        Slack channel (or LEPUS_SLACK_CHANNEL)
   -v, --version         show program's version number and exit
 ```
 

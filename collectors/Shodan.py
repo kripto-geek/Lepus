@@ -24,7 +24,8 @@ def init(domain):
     try:
         results = api.search(f'hostname:"{domain}"')
         for result in results['matches']:
-            SD.extend(findall(rf'([\w\d][\w\d\-\.]*\.{domain.replace(".", "\\.")})', result['data']))
+            pattern = r"([\w\d][\w\d\-\.]*\." + domain.replace(".", r"\.") + r")"
+            SD.extend(findall(pattern, result['data']))
         print(f"  \\__ {colored('Subdomains found', 'green')}: {len(set(SD))}")
     except shodan.APIError as e:
         print(f"  \\__ {colored('Shodan API Error', 'red')}: {e}")

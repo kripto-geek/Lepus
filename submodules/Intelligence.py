@@ -1,205 +1,217 @@
-import os
-import csv
+"""Correlation engine: turn DB findings into a prioritized threat report.
+
+The 3.6.x version read CSV files written by other modules, which silently
+skipped data whenever a module wasn't run. This version reads only SQLite.
+"""
+
 import json
+import os
+from datetime import datetime, timedelta
+from urllib.parse import urlparse
+
 import requests
 from termcolor import colored
-from datetime import datetime, timedelta
+
+import utilities.DatabaseHelpers
+from submodules.InterestingSubdomainDetector import INTERESTING_KEYWORDS
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 KEV_CACHE_FILE = "kev_cache.json"
 CACHE_DURATION_HOURS = 24
 
+RISKY_TECHNOLOGIES = ("Jenkins", "phpMyAdmin", "Grafana", "Kibana", "Confluence")
+
+
 def get_kev_data():
-    """
-    Fetches CISA Known Exploited Vulnerabilities (KEV) data, using a local cache.
-    """
+    """Fetch the CISA KEV catalog, caching it for 24 hours."""
     try:
         if os.path.exists(KEV_CACHE_FILE):
-            cache_mod_time = datetime.fromtimestamp(os.path.getmtime(KEV_CACHE_FILE))
-            if datetime.now() - cache_mod_time < timedelta(hours=CACHE_DURATION_HOURS):
-                with open(KEV_CACHE_FILE, 'r') as f:
-                    return json.load(f)
-
+            age = datetime.now() - datetime.fromtimestamp(os.path.getmtime(KEV_CACHE_FILE))
+            if age < timedelta(hours=CACHE_DURATION_HOURS):
+                with open(KEV_CACHE_FILE, "r", encoding="utf-8") as handle:
+                    return json.load(handle)
         print(colored("  \\__ Fetching latest CISA KEV catalog...", "blue"))
         response = requests.get(KEV_URL, timeout=15)
         response.raise_for_status()
-        kev_data = response.json()
-        with open(KEV_CACHE_FILE, 'w') as f:
-            json.dump(kev_data, f)
-        return kev_data
-    except requests.RequestException as e:
-        print(colored(f"  \\__ Could not fetch CISA KEV catalog: {e}", "red"))
+        data = response.json()
+        with open(KEV_CACHE_FILE, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        return data
+    except (requests.RequestException, ValueError, OSError) as exc:
+        print(colored(f"  \\__ Could not refresh CISA KEV catalog ({type(exc).__name__}).", "yellow"))
         if os.path.exists(KEV_CACHE_FILE):
-            print(colored("  \\__ Using potentially outdated cache.", "yellow"))
-            with open(KEV_CACHE_FILE, 'r') as f:
-                return json.load(f)
+            print(colored("  \\__ Falling back to the cached catalog.", "yellow"))
+            try:
+                with open(KEV_CACHE_FILE, "r", encoding="utf-8") as handle:
+                    return json.load(handle)
+            except (ValueError, OSError):
+                pass
         return None
 
-def init(domain):
-    print(colored("[*]-Starting intelligence correlation...", "yellow"))
-    
-    findings_dir = os.path.join("findings", domain)
-    if not os.path.exists(findings_dir):
-        print(colored(f"  \\__ Findings directory for {domain} not found.", "red"))
-        return
 
-    kev_data = get_kev_data()
-    kev_cves = {vuln['cveID'] for vuln in kev_data.get('vulnerabilities', [])} if kev_data else set()
+def _cve_ids(value):
+    if isinstance(value, (list, tuple)):
+        value = ", ".join(str(item) for item in value)
+    return {part.strip().upper() for part in str(value or "").split(",") if part.strip()}
 
-    # Placeholder for where we'll store the data from CSVs
-    interesting_subdomains = []
+
+def _host_of(url):
+    if "://" in (url or ""):
+        return urlparse(url).hostname or ""
+    return urlparse(f"https://{url}").hostname or ""
+
+
+def generate_report(domain, findings, kev_cves):
+    """Correlate DB findings into a Markdown threat report."""
+    vulnerabilities = findings.get("vulnerabilities", [])
+    resolved = [item["subdomain"] for item in findings.get("resolved_subdomains", [])]
     technologies = {}
-    vulnerabilities = []
-    sensitive_files = []
+    for item in findings.get("technologies", []):
+        technologies.setdefault(item["subdomain"], []).append(item["technology"])
+    sensitive = {}
+    for item in findings.get("sensitive_files", []):
+        sensitive.setdefault(item["subdomain"], []).append(item["url"])
+    interesting = {
+        host for host in resolved
+        if any(keyword in host.lower() for keyword in INTERESTING_KEYWORDS)
+    }
+    interesting.update(item["subdomain"] for item in findings.get("interesting_subdomains", []))
+    takeovers = {item["subdomain"]: item for item in findings.get("takeovers", [])}
 
-    # Read interesting subdomains
-    try:
-        with open(os.path.join(findings_dir, 'interesting_subdomains.csv'), 'r') as f:
-            reader = csv.reader(f)
-            next(reader)  # Skip header
-            interesting_subdomains = [row[0] for row in reader]
-    except FileNotFoundError:
-        print(colored("  \\__ 'interesting_subdomains.csv' not found, skipping.", "yellow"))
+    hosts = set(resolved) | set(technologies) | set(sensitive) | set(takeovers)
+    for vuln in vulnerabilities:
+        host = vuln.get("subdomain") or _host_of(vuln.get("url"))
+        if host:
+            hosts.add(host)
 
-    # Read technologies
-    try:
-        with open(os.path.join(findings_dir, 'technologies_deep.csv'), 'r') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                subdomain = row.get('subdomain')
-                tech = row.get('technology')
-                if subdomain not in technologies:
-                    technologies[subdomain] = []
-                technologies[subdomain].append(tech)
-    except FileNotFoundError:
-        print(colored("  \\__ 'technologies_deep.csv' not found, skipping.", "yellow"))
-
-    # Read vulnerabilities
-    try:
-        with open(os.path.join(findings_dir, 'vulnerabilities.csv'), 'r') as f:
-            reader = csv.DictReader(f)
-            # This is a hack to handle the inconsistent JSON from nuclei
-            for row in reader:
-                try:
-                    info_dict = json.loads(row.get('info', '{}').replace("'", '"'))
-                    row['info'] = info_dict
-                    vulnerabilities.append(row)
-                except json.JSONDecodeError:
-                    # Fallback for when info is not a valid json string
-                    row['info'] = {'name': 'N/A', 'severity': 'info'}
-                    vulnerabilities.append(row)
-
-    except FileNotFoundError:
-        print(colored("  \\__ 'vulnerabilities.csv' not found, skipping.", "yellow"))
-
-    # Read sensitive files
-    try:
-        with open(os.path.join(findings_dir, 'sensitive_files.csv'), 'r') as f:
-            reader = csv.reader(f)
-            next(reader)  # Skip header
-            sensitive_files = [row[0] for row in reader]
-    except FileNotFoundError:
-        print(colored("  \\__ 'sensitive_files.csv' not found, skipping.", "yellow"))
-
-    # Correlation Logic
-    report = generate_report(domain, interesting_subdomains, technologies, vulnerabilities, sensitive_files, kev_cves)
-    
-    report_path = os.path.join(findings_dir, f"{domain}_Threat_Report.md")
-    with open(report_path, 'w') as f:
-        f.write(report)
-
-    print(colored(f"[*]-Intelligence report generated: {report_path}", "green"))
-
-def generate_report(domain, interesting, techs, vulns, sensitive, kev_cves):
-    report = f"# Lepus Intelligence Report for {domain}\n"
-    report += f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-
-    critical_findings = []
-    high_findings = []
-    medium_findings = []
-
-    all_subdomains = set(interesting) | set(techs.keys())
-    for v in vulns:
-        host = v.get('host', '').replace('https://', '').replace('http://', '').split(':')[0]
-        all_subdomains.add(host)
-    for u in sensitive:
-        host = u.replace('https://', '').replace('http://', '').split('/')[0]
-        all_subdomains.add(host)
-
-    for sub in all_subdomains:
+    buckets = {"critical": [], "high": [], "medium": []}
+    kev_hits = 0
+    for host in sorted(hosts):
         score = 0
         reasons = []
+        host_lower = host.lower()
 
-        if sub in interesting:
+        if host in interesting or any(k in host_lower for k in INTERESTING_KEYWORDS):
             score += 10
-            reasons.append("Flagged as 'interesting' due to keywords (e.g., admin, api, dev).")
+            reasons.append("Name matches an interesting-host keyword (admin, api, staging, ...).")
 
-        sub_vulns = [v for v in vulns if sub in v.get('host', '')]
-        for v in sub_vulns:
-            info = v.get('info', {})
-            name = info.get('name', 'N/A')
-            severity = info.get('severity', 'info')
-            cve_id = info.get('cve-id')
-            matched_at = v.get('matched-at', 'N/A')
-
-            is_kev = cve_id and cve_id in kev_cves
-            
-            if is_kev:
-                score += 100 # Escalate to critical
-                reasons.append(f"**🔥 ACTIVELY EXPLOITED (CISA KEV):** {name} ({cve_id}) at {matched_at}")
-            elif severity == 'critical':
+        for vuln in vulnerabilities:
+            vuln_host = vuln.get("subdomain") or _host_of(vuln.get("url"))
+            if host and vuln_host != host:
+                continue
+            severity = (vuln.get("severity") or "unknown").lower()
+            cves = _cve_ids(vuln.get("cve"))
+            title = vuln.get("template_id") or "Unnamed template"
+            location = vuln.get("url") or "n/a"
+            exploited = bool(cves & set(kev_cves))
+            if exploited:
+                kev_hits += 1
+                score += 100
+                reasons.append(
+                    f"**ACTIVELY EXPLOITED (CISA KEV):** {title} "
+                    f"({', '.join(sorted(cves & set(kev_cves)))}) at {location}"
+                )
+            elif severity == "critical":
                 score += 50
-                reasons.append(f"**Critical Vulnerability:** {name} at {matched_at}")
-            elif severity == 'high':
+                reasons.append(f"**Critical vulnerability:** {title} at {location}")
+            elif severity == "high":
                 score += 30
-                reasons.append(f"**High Vulnerability:** {name} at {matched_at}")
-            elif severity == 'medium':
+                reasons.append(f"**High vulnerability:** {title} at {location}")
+            elif severity == "medium":
                 score += 10
-                reasons.append(f"Medium Vulnerability: {name} at {matched_at}")
+                reasons.append(f"Medium vulnerability: {title} at {location}")
 
-        sub_sensitive = [s for s in sensitive if sub in s]
-        if sub_sensitive:
+        if host in takeovers:
+            score += 80
+            reasons.append(
+                f"**Potential subdomain takeover:** provider {takeovers[host]['provider']}, "
+                f"signature {takeovers[host]['signature']}"
+            )
+
+        if host in sensitive:
             score += 25
-            reasons.append(f"Exposes sensitive files: {', '.join(sub_sensitive)}")
+            reasons.append(f"Exposes sensitive files: {', '.join(sensitive[host][:5])}")
 
-        sub_techs = techs.get(sub, [])
-        if any("Jenkins" in t for t in sub_techs) or any("phpMyAdmin" in t for t in sub_techs):
+        host_techs = technologies.get(host, [])
+        if any(any(risky in tech for risky in RISKY_TECHNOLOGIES) for tech in host_techs):
             score += 15
-            reasons.append(f"Running potentially risky technology: {', '.join(sub_techs)}")
+            reasons.append(f"Runs high-interest technology: {', '.join(host_techs[:5])}")
 
         if score >= 100:
-             critical_findings.append({'subdomain': sub, 'reasons': reasons})
+            buckets["critical"].append((host, score, reasons))
         elif score >= 40:
-            high_findings.append({'subdomain': sub, 'reasons': reasons})
+            buckets["high"].append((host, score, reasons))
         elif score >= 10:
-            medium_findings.append({'subdomain': sub, 'reasons': reasons})
+            buckets["medium"].append((host, score, reasons))
 
-    if critical_findings:
-        report += "## 🔥 CRITICAL FINDINGS\n"
-        for f in sorted(critical_findings, key=lambda x: x['subdomain']):
-            report += f"### {f['subdomain']}\n"
-            for reason in f['reasons']:
-                report += f"- {reason}\n"
-            report += "\n"
+    generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    report = [f"# Lepus Threat Report — {domain}", "", f"Generated: {generated}", ""]
+    report.append("## Posture")
+    report.append("")
+    report.append(f"- Resolved hosts analysed: {len(resolved)}")
+    report.append(f"- Vulnerabilities: {len(vulnerabilities)} (CISA KEV hits: {kev_hits})")
+    report.append(f"- Potential takeovers: {len(takeovers)}")
+    report.append(f"- Critical / high / medium hosts: "
+                  f"{len(buckets['critical'])} / {len(buckets['high'])} / {len(buckets['medium'])}")
+    report.append("")
 
-    if high_findings:
-        report += "## HIGH-PRIORITY FINDINGS\n"
-        for f in sorted(high_findings, key=lambda x: x['subdomain']):
-            report += f"### {f['subdomain']}\n"
-            for reason in f['reasons']:
-                report += f"- {reason}\n"
-            report += "\n"
+    titles = {
+        "critical": "CRITICAL FINDINGS",
+        "high": "HIGH-PRIORITY FINDINGS",
+        "medium": "MEDIUM-PRIORITY FINDINGS",
+    }
+    for level in ("critical", "high", "medium"):
+        if not buckets[level]:
+            continue
+        report.append(f"## {titles[level]}")
+        report.append("")
+        for host, score, reasons in buckets[level]:
+            report.append(f"### {host} — score {score}")
+            report.extend(f"- {reason}" for reason in reasons)
+            report.append("")
 
-    if medium_findings:
-        report += "## MEDIUM-PRIORITY FINDINGS\n"
-        for f in sorted(medium_findings, key=lambda x: x['subdomain']):
-            report += f"### {f['subdomain']}\n"
-            for reason in f['reasons']:
-                report += f"- {reason}\n"
-            report += "\n"
-            
-    if not critical_findings and not high_findings and not medium_findings:
-        report += "## No High-Impact Findings\n"
-        report += "No significant correlations were found based on the current ruleset.\n"
+    if not any(buckets.values()):
+        report.append("## No High-Impact Findings")
+        report.append("")
+        report.append("No significant correlations were found with the available data.")
+        report.append("")
 
-    return report
+    report.append("## Module coverage")
+    report.append("")
+    coverage = {
+        "Resolved hosts": len(resolved),
+        "Technologies": len(technologies),
+        "Vulnerabilities": len(vulnerabilities),
+        "Sensitive files": len(sensitive),
+        "Takeovers": len(takeovers),
+        "Interesting hosts": len(interesting),
+    }
+    report.extend(f"- {name}: {count}" for name, count in coverage.items())
+    report.append("")
+    report.append("_A zero means that module was not run or found nothing; "
+                  "the report never silently skipped a data source._")
+    return "\n".join(report) + "\n"
+
+
+def init(db, domain):
+    print(colored("\n[*]-Correlating findings into a threat report...", "yellow"))
+    findings = utilities.DatabaseHelpers.getAllFindings(db, domain)
+    kev_data = get_kev_data()
+    cves = {
+        item.get("cveID", "").upper()
+        for item in (kev_data or {}).get("vulnerabilities", [])
+        if item.get("cveID")
+    }
+    report = generate_report(domain, findings, cves)
+
+    findings_dir = os.path.join("findings", domain)
+    os.makedirs(findings_dir, exist_ok=True)
+    report_path = os.path.join(findings_dir, f"{domain}_Threat_Report.md")
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write(report)
+
+    # Keep the console output honest and compact.
+    flagged = sum(1 for line in report.splitlines() if line.startswith("### "))
+    print(colored(f"  \\__ Threat report: {report_path}", "green"))
+    print(colored(f"  \\__ Prioritized hosts: {flagged}", "cyan"))
+    return report_path

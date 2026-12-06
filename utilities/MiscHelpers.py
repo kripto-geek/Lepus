@@ -3,37 +3,66 @@ from termcolor import colored
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import FlushError
 from ipaddress import ip_address, ip_network
-from os import makedirs, listdir, stat, remove
-from utilities.DatabaseHelpers import Record, Wildcard, Resolution, Unresolved, ASN, Network, OpenPort, URL, Takeover, Technology, SensitiveFile, Vulnerability, ScanSnapshot
+from os import makedirs, listdir, stat, remove, environ
+from utilities.DatabaseHelpers import (
+    Record, Wildcard, Resolution, Unresolved, ASN, Network, OpenPort, URL,
+    Takeover, Technology, SensitiveFile, Vulnerability, ScanSnapshot,
+    ScanFinding, full_hostname,
+)
 from collections import defaultdict
-from sqlalchemy import exists, text
+from sqlalchemy import exists, text, func
+import re
+import shutil
 import requests
-import json
+
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    re.IGNORECASE,
+)
+
+DIFF_KINDS = ("resolved", "unresolved", "port", "takeover", "vulnerability")
+
+DIFF_LABELS = {
+    "resolved": "resolved subdomains",
+    "unresolved": "unresolved subdomains",
+    "port": "open ports",
+    "takeover": "potential takeovers",
+    "vulnerability": "vulnerabilities",
+}
+
+TOOL_FEATURES = {
+    "nuclei": "--vuln-scan",
+    "ffuf": "--dir-brute",
+    "subfinder": "passive collectors",
+    "amass": "passive collectors",
+    "httpx": "--tech-profile",
+}
+
+
+def _arg_error(parser, message):
+    parser.print_usage()
+    print("lepus.py: error: {0}".format(message))
+    return False
+
 
 def checkArgumentValidity(parser, args):
     if args.permutation_wordlist and not args.permutate and args.permutation_wordlist.name != "lists/words.txt":
-        parser.print_usage()
-        print("lepus.py: error: argument -pw/--permutation-wordlist: missing required argument '--permutate'")
-        return False
+        return _arg_error(parser, "argument -pw/--permutation-wordlist: missing required argument '--permutate'")
 
     if args.ranges and not args.reverse:
-        parser.print_usage()
-        print("lepus.py: error: argument -r/--ranges: missing required argument '--reverse'")
-        return False
+        return _arg_error(parser, "argument -r/--ranges: missing required argument '--reverse'")
 
     if args.ranges:
+        cidr = ""
         try:
             for cidr in args.ranges.split(","):
                 ip_network(str(cidr))
         except Exception:
-            parser.print_usage()
-            print("lepus.py: error: argument -r/--ranges: invalid ip range: '{0}' ".format(cidr))
-            return False
+            return _arg_error(parser, "argument -r/--ranges: invalid ip range: '{0}'".format(cidr))
 
     if args.ports and not args.portscan:
-        parser.print_usage()
-        print("lepus.py: error: argument -p/--ports: missing required argument '--portscan'")
-        return False
+        return _arg_error(parser, "argument -p/--ports: missing required argument '--portscan'")
 
     if args.ports:
         if args.ports not in ["small", "medium", "large", "huge"]:
@@ -41,16 +70,30 @@ def checkArgumentValidity(parser, args):
                 ports = [int(port.strip()) for port in args.ports.split(",")]
                 for port in ports:
                     if port < 0 or port > 65535:
-                        parser.print_usage()
-                        print("lepus.py: error: argument -p/--ports: invalid port: '{0}' ".format(port))
-                        return False
+                        return _arg_error(parser, "argument -p/--ports: invalid port: '{0}'".format(port))
             except Exception:
-                parser.print_usage()
-                print("lepus.py: error: argument -p/--ports: invalid set of ports: '{0}'".format(args.ports))
-                return False
+                return _arg_error(parser, "argument -p/--ports: invalid set of ports: '{0}'".format(args.ports))
+
+    if args.threads < 1:
+        return _arg_error(parser, "argument -t/--threads: must be at least 1")
+    if args.collector_timeout < 1:
+        return _arg_error(parser, "argument --collector-timeout: must be at least 1 second")
+    if getattr(args, "nuclei_timeout", 600) < 1:
+        return _arg_error(parser, "argument --nuclei-timeout: must be at least 1 second")
+    if min(args.markov_state, args.markov_length, args.markov_quantity) < 1:
+        return _arg_error(parser, "Markov parameters (-ms, -ml, -mq) must be at least 1")
+
+    domain = (args.domain or "").strip().rstrip(".")
+    if not DOMAIN_RE.match(domain):
+        return _arg_error(parser, "domain: expected a bare domain such as 'example.com'")
+    args.domain = domain.lower()
+
+    if bool(args.slack_token) != bool(args.slack_channel):
+        return _arg_error(parser, "--slack-token and --slack-channel must be provided together")
+    if bool(args.telegram_token) != bool(args.telegram_chat_id):
+        return _arg_error(parser, "--telegram-token and --telegram-chat must be provided together")
 
     return True
-
 
 def loadOldFindings(db, domain):
     old_resolved = set()
@@ -240,88 +283,200 @@ def generateURLs(db, domain, portscan, timestamp):
         db.rollback()
 
 
+def get_notification_credentials(args):
+    """CLI arguments win; environment variables are the secret-safe fallback."""
+    return {
+        "slack_token": args.slack_token or environ.get("LEPUS_SLACK_TOKEN"),
+        "slack_channel": args.slack_channel or environ.get("LEPUS_SLACK_CHANNEL"),
+        "telegram_token": args.telegram_token or environ.get("LEPUS_TELEGRAM_TOKEN"),
+        "telegram_chat_id": args.telegram_chat_id or environ.get("LEPUS_TELEGRAM_CHAT"),
+    }
+
+
 def slack_notification(token, channel, text):
     try:
         from slack_sdk import WebClient
-        client = WebClient(token=token)
-        client.chat_postMessage(channel=channel, text=text, username="Lepus", icon_emoji=":rabbit2:")
-    except Exception as e:
-        print(colored(f"  \\__ Slack notification failed: {e}", "red"))
+        WebClient(token=token).chat_postMessage(
+            channel=channel, text=text, username="Lepus", icon_emoji=":rabbit2:"
+        )
+        print(colored("  \\__ Slack notification sent", "green"))
+    except Exception as exc:
+        # Never echo the exception: Slack SDK errors can contain the token.
+        print(colored(f"  \\__ Slack notification failed ({type(exc).__name__})", "red"))
 
 
 def telegram_notification(token, chat_id, text):
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-        requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print(colored(f"  \\__ Telegram notification failed: {e}", "red"))
+        response = requests.post(
+            url, json={"chat_id": chat_id, "text": text}, timeout=10
+        )
+        response.raise_for_status()
+        print(colored("  \\__ Telegram notification sent", "green"))
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", type(exc).__name__)
+        print(colored(f"  \\__ Telegram notification failed ({status})", "red"))
 
 
 def send_notification(args, text):
-    if args.slack_token and args.slack_channel:
-        slack_notification(args.slack_token, args.slack_channel, text)
-    if args.telegram_token and args.telegram_chat_id:
-        telegram_notification(args.telegram_token, args.telegram_chat_id, text)
+    """Send a message through every configured transport. Returns the count sent."""
+    creds = get_notification_credentials(args)
+    sent = 0
+    if creds["slack_token"] and creds["slack_channel"]:
+        slack_notification(creds["slack_token"], creds["slack_channel"], text)
+        sent += 1
+    if creds["telegram_token"] and creds["telegram_chat_id"]:
+        telegram_notification(creds["telegram_token"], creds["telegram_chat_id"], text)
+        sent += 1
+    return sent
 
 
-def compute_scan_diff(db, domain, scan_timestamp):
-    new_resolved = []
-    new_open_ports = []
-    new_takeovers = []
+def tool_preflight():
+    """Report external tools and the Lepus features they enable."""
+    return [
+        {"tool": tool, "feature": feature, "available": shutil.which(tool) is not None}
+        for tool, feature in TOOL_FEATURES.items()
+    ]
 
-    previous_snapshot = (
-        db.query(ScanSnapshot)
-        .filter(ScanSnapshot.domain == domain, ScanSnapshot.scan_timestamp < scan_timestamp)
-        .order_by(ScanSnapshot.scan_timestamp.desc())
-        .first()
+
+def _current_finding_sets(db, domain, scan_start):
+    """Collect the findings written during this scan (timestamp >= start)."""
+    sets = {kind: set() for kind in DIFF_KINDS}
+
+    for row in db.query(Resolution).filter(
+        Resolution.domain == domain, Resolution.timestamp >= scan_start
+    ):
+        sets["resolved"].add(full_hostname(row.subdomain, domain))
+    for row in db.query(Unresolved).filter(
+        Unresolved.domain == domain, Unresolved.timestamp >= scan_start
+    ):
+        sets["unresolved"].add(full_hostname(row.subdomain, domain))
+    for row in db.query(OpenPort).filter(
+        OpenPort.domain == domain, OpenPort.timestamp >= scan_start
+    ):
+        sets["port"].add(f"{row.address}:{row.port}")
+    for row in db.query(Takeover).filter(
+        Takeover.domain == domain, Takeover.timestamp >= scan_start
+    ):
+        sets["takeover"].add(full_hostname(row.subdomain, domain))
+    for row in db.query(Vulnerability).filter(
+        Vulnerability.domain == domain, Vulnerability.timestamp >= scan_start
+    ):
+        sets["vulnerability"].add(row.url)
+    return sets
+
+
+def _previous_finding_sets(db, domain, previous_timestamp):
+    sets = {kind: set() for kind in DIFF_KINDS}
+    for row in db.query(ScanFinding).filter(
+        ScanFinding.domain == domain,
+        ScanFinding.scan_timestamp == previous_timestamp,
+    ):
+        if row.kind in sets:
+            sets[row.kind].add(row.value)
+    return sets
+
+
+def _format_delta(kind, added, removed, limit=6):
+    lines = []
+    label = DIFF_LABELS[kind]
+    for items, verb, sign in ((added, "new", "+"), (removed, "no longer seen", "-")):
+        if not items:
+            continue
+        shown = ", ".join(items[:limit])
+        if len(items) > limit:
+            shown += f", ... (+{len(items) - limit} more)"
+        lines.append(f"  {sign} {len(items)} {verb} {label}: {shown}")
+    return lines
+
+
+def compute_scan_diff(db, domain, scan_start):
+    """Compare this scan's finding sets with the previous scan's sets.
+
+    Returns a dict with `added`, `removed`, `lines`, `new_takeovers`,
+    `new_vulnerabilities`, `has_baseline` and `has_changes`.
+    """
+    current = _current_finding_sets(db, domain, scan_start)
+    previous_timestamp = db.query(func.max(ScanFinding.scan_timestamp)).filter(
+        ScanFinding.domain == domain,
+        ScanFinding.scan_timestamp < scan_start,
+    ).scalar()
+    previous = (
+        _previous_finding_sets(db, domain, previous_timestamp)
+        if previous_timestamp is not None else None
     )
 
-    current_resolved = (
-        db.query(Resolution)
-        .filter(Resolution.domain == domain, Resolution.timestamp == scan_timestamp)
-        .count()
-    )
-    current_unresolved = (
-        db.query(Unresolved)
-        .filter(Unresolved.domain == domain, Unresolved.timestamp == scan_timestamp)
-        .count()
-    )
-    current_ports = (
-        db.query(OpenPort)
-        .filter(OpenPort.domain == domain, OpenPort.timestamp == scan_timestamp)
-        .count()
-    )
-    current_takeovers = (
-        db.query(Takeover)
-        .filter(Takeover.domain == domain, Takeover.timestamp == scan_timestamp)
-        .count()
-    )
+    added = {k: sorted(current[k] - previous[k]) if previous else [] for k in DIFF_KINDS}
+    removed = {k: sorted(previous[k] - current[k]) if previous else [] for k in DIFF_KINDS}
 
-    db.add(ScanSnapshot(
-        domain=domain, scan_timestamp=scan_timestamp,
-        resolved_count=current_resolved,
-        unresolved_count=current_unresolved,
-        open_port_count=current_ports,
-        takeover_count=current_takeovers,
-    ))
+    existing = {
+        (row.kind, row.value)
+        for row in db.query(ScanFinding).filter(
+            ScanFinding.domain == domain, ScanFinding.scan_timestamp == scan_start
+        )
+    }
+    for kind in DIFF_KINDS:
+        for value in current[kind]:
+            if (kind, value) not in existing:
+                db.add(ScanFinding(
+                    domain=domain, scan_timestamp=scan_start, kind=kind, value=value
+                ))
     try:
+        db.add(ScanSnapshot(
+            domain=domain,
+            scan_timestamp=scan_start,
+            resolved_count=len(current["resolved"]),
+            unresolved_count=len(current["unresolved"]),
+            open_port_count=len(current["port"]),
+            takeover_count=len(current["takeover"]),
+        ))
         db.commit()
     except (IntegrityError, FlushError):
         db.rollback()
 
-    if previous_snapshot:
-        if current_resolved > previous_snapshot.resolved_count:
-            net_new = current_resolved - previous_snapshot.resolved_count
-            new_resolved.append(f"  + {net_new} new resolved subdomains")
-        if current_ports > previous_snapshot.open_port_count:
-            net_new = current_ports - previous_snapshot.open_port_count
-            new_open_ports.append(f"  + {net_new} new open ports")
-        if current_takeovers > previous_snapshot.takeover_count:
-            net_new = current_takeovers - previous_snapshot.takeover_count
-            new_takeovers.append(f"  + {net_new} new potential takeovers")
+    lines = []
+    for kind in DIFF_KINDS:
+        lines.extend(_format_delta(kind, added[kind], removed[kind]))
+    if previous is None:
+        lines = ["  Baseline saved — no previous scan to compare against."]
 
-    return new_resolved, new_open_ports, new_takeovers
+    return {
+        "added": added,
+        "removed": removed,
+        "lines": lines,
+        "new_takeovers": added["takeover"],
+        "new_vulnerabilities": added["vulnerability"],
+        "has_baseline": previous is not None,
+        "has_changes": any(added[k] or removed[k] for k in DIFF_KINDS),
+    }
+
+
+def build_scan_summary(db, domain, scan_start, diff):
+    """Plain-text summary suitable for Slack/Telegram notifications."""
+    counts = {
+        "resolved": db.query(Resolution).filter(
+            Resolution.domain == domain, Resolution.timestamp >= scan_start
+        ).count(),
+        "ports": db.query(OpenPort).filter(
+            OpenPort.domain == domain, OpenPort.timestamp >= scan_start
+        ).count(),
+        "takeovers": db.query(Takeover).filter(
+            Takeover.domain == domain, Takeover.timestamp >= scan_start
+        ).count(),
+        "vulnerabilities": db.query(Vulnerability).filter(
+            Vulnerability.domain == domain, Vulnerability.timestamp >= scan_start
+        ).count(),
+    }
+    text = [
+        f"Lepus scan complete — {domain}",
+        datetime.fromtimestamp(scan_start).strftime("%Y-%m-%d %H:%M:%S"),
+        f"Resolved: {counts['resolved']} | Open ports: {counts['ports']} | "
+        f"Takeovers: {counts['takeovers']} | Vulnerabilities: {counts['vulnerabilities']}",
+        "",
+        "Changes since last scan:",
+    ]
+    text.extend(diff["lines"] if diff["lines"] else ["  No changes detected."])
+    return "\n".join(text)
 
 
 def exportFindings(db, domain, old_resolved, interrupt):

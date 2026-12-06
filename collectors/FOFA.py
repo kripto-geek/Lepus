@@ -30,7 +30,8 @@ def init(domain):
                 print(f"  \\__ {colored('FOFA API Error', 'red')}: {data['errmsg']}")
                 return []
             for result in data.get('results', []):
-                FOFA.extend(findall(rf'([\w\d][\w\d\-\.]*\.{domain.replace(".", "\\.")})', str(result)))
+                pattern = r"([\w\d][\w\d\-\.]*\." + domain.replace(".", r"\.") + r")"
+                FOFA.extend(findall(pattern, str(result)))
             print(f"  \\__ {colored('Subdomains found', 'green')}: {len(set(FOFA))}")
         else:
             print(f"  \\__ {colored('Error', 'red')}: {response.status_code}")

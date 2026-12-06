@@ -1,3 +1,37 @@
+# Version 3.7.0
+
+### --- Collector reliability follow-up
+1. **Zero results were indistinguishable from skips**: the collector summary now reports `OK`, `PARTIAL`, `SKIP`, `RATE`, `TIME` or `ERROR` with a short reason, so a missing API key or a timed-out source is obvious instead of reading as "0 subdomains".
+2. **Amass v5 was called with the wrong subcommand**: `subs` only reads an empty index; the collector now detects the major version and runs `enum -passive` with version-correct output flags and an explicit timeout message.
+3. **CertSpotter parsed JSON with a regex** and gave up on the first 404/429: it now parses `dns_names` properly, follows `rel="next"` pagination, retries rate limits with backoff, and keeps partial results when a later page fails.
+4. **crt.sh 502s were treated as permanent**: added three attempts with backoff and a clear "unavailable" message.
+5. **WaybackMachine read timeout was too short**: raised to 60s with one retry; large domains no longer silently return zero.
+6. Added 11 regression tests for collector status classification, Amass command selection, CertSpotter parsing/pagination and CRT retries.
+
+### --- Bug Fixes
+1. **Collector timeout leaked threads**: cancelling the asyncio future never stopped the worker thread; collectors now run in daemon threads with a queue, so a hung source cannot keep the process alive after `--collector-timeout`.
+2. **Apex domain was dropped**: `getResolvedSubdomains` skipped records with an empty subdomain prefix, so the base domain never reached technology/vulnerability scans.
+3. **`--diff` compared counts, not findings**: now stores per-scan finding sets in `scan_findings` and reports the exact new and lost hostnames, ports, takeovers and vulnerabilities.
+4. **Dead notification helper**: `send_notification` was defined but never called; end-of-scan summaries now go to every configured transport, with takeover alerts sent immediately.
+5. **Vulnerabilities never reached the database**: the `Vulnerability` table existed but was never written, so reports could not show Nuclei results. Findings are now persisted with severity, template ID and CVE.
+6. **Global warning suppression**: removed `simplefilter("ignore")`; real warnings are visible again.
+7. **Nuclei scratch files collided across domains**: moved into `findings/<domain>/` with cleanup in a `finally` block; timeout is configurable with `--nuclei-timeout`.
+8. **Python 3.10 f-string compatibility**: removed backslash escapes inside f-strings in three collectors.
+9. **`-pw` default was opened by argparse**: the default string was treated as a file path, breaking runs from any directory other than the repo root.
+
+### --- New Features
+1. **Single source of truth**: technologies, sensitive files and vulnerabilities are written to SQLite; CSVs remain as compatibility exports. The intelligence engine reads only the database.
+2. **HTML report dashboard**: self-contained responsive report with risk posture meter, stat cards, sticky navigation, live table filtering, severity chips, technology bar chart and all finding categories.
+3. **Versioned JSON report** with `schema_version`, `tool_version`, UTC `generated_at` and summary counts.
+4. **Environment-based notification credentials** (`LEPUS_SLACK_TOKEN`, `LEPUS_SLACK_CHANNEL`, `LEPUS_TELEGRAM_TOKEN`, `LEPUS_TELEGRAM_CHAT`) and `--no-notify` opt-out.
+5. **`--tools-check`** preflight lists external tools and the features they enable.
+6. **CLI scan dashboard** with risk posture and counts after each run.
+
+### --- Misc
+1. Added pytest suite (27 tests), ruff configuration, GitHub Actions matrix for Python 3.10-3.12, and `pyproject.toml` with a `lepus` console script.
+2. Additive SQLite migrations for existing databases; no destructive rewrites.
+3. Bumped version to 3.7.0; refreshed README install instructions and arguments.
+
 # Version 3.6.1
 
 ### --- Bug Fixes

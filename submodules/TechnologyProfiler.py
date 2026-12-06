@@ -227,6 +227,22 @@ def init(db, domain, threads=10):
                 print(colored(f"  \\__ Processed {processed_count}/{len(resolved_subdomains)} subdomains...", "blue"))
 
     if all_findings:
+        timestamp = int(time.time())
+        for finding in all_findings:
+            db.add(utilities.DatabaseHelpers.Technology(
+                domain=domain,
+                subdomain=utilities.DatabaseHelpers.normalize_subdomain(
+                    finding["subdomain"], domain
+                ),
+                technology=finding["technology"],
+                timestamp=timestamp,
+            ))
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            print(colored("  \\__ Could not persist technologies to the database.", "red"))
+
         findings_dir = os.path.join("findings", domain)
         os.makedirs(findings_dir, exist_ok=True)
         csv_path = os.path.join(findings_dir, "technologies_deep.csv")

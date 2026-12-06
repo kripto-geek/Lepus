@@ -1,40 +1,40 @@
 #!/usr/bin/env python3
+"""Lepus - infrastructure reconnaissance, one database, no CSV plumbing."""
 
-from argparse import ArgumentParser, FileType
-from warnings import simplefilter
-from termcolor import colored
-from time import sleep, time
-from gc import collect
 import asyncio
 import importlib
+import io
 import pkgutil
+import queue
 import sys
+import threading
+from argparse import ArgumentParser, FileType
+from time import time
+
+from termcolor import colored
+
 import collectors
+import submodules.DirectoryBruteforcer
+import submodules.Intelligence
+import submodules.InterestingSubdomainDetector
+import submodules.Markov
 import submodules.Permutations
 import submodules.PortScan
 import submodules.ReverseLookups
+import submodules.SensitiveFileScanner
 import submodules.TakeOver
-import submodules.Markov
 import submodules.TechnologyProfiler
 import submodules.VulnerabilityScanner
-import submodules.InterestingSubdomainDetector
-import submodules.SensitiveFileScanner
-import submodules.DirectoryBruteforcer
-import submodules.Intelligence
 import utilities.DatabaseHelpers
-import utilities.Reporting
 import utilities.MiscHelpers
+import utilities.Reporting
 import utilities.ScanHelpers
-import threading
 
-simplefilter("ignore")
-version = "3.6.1"
+__version__ = version = "3.7.0"
 
 
 class _ThreadLocalStdout:
-    """Thread-safe stdout wrapper: prefixes worker-thread output with the
-    collector's name and serializes writes so concurrent collectors don't
-    garble each other's lines."""
+    """Serialize concurrent collector output and prefix it with its source."""
 
     def __init__(self, original):
         self._original = original
@@ -44,12 +44,21 @@ class _ThreadLocalStdout:
     def set_label(self, label):
         self._local.label = label
         self._local.at_line_start = True
+        self._local.capture = io.StringIO()
 
     def clear_label(self):
         self._local.label = None
+        self._local.capture = None
+
+    def captured(self):
+        capture = getattr(self._local, "capture", None)
+        return capture.getvalue() if capture else ""
 
     def write(self, data):
         label = getattr(self._local, "label", None)
+        capture = getattr(self._local, "capture", None)
+        if capture is not None:
+            capture.write(data)
         with self._lock:
             if not label:
                 return self._original.write(data)
@@ -57,10 +66,7 @@ class _ThreadLocalStdout:
                 if self._local.at_line_start and part and part != "\n":
                     self._original.write(colored(f"[{label}] ", "cyan"))
                 self._original.write(part)
-                if part.endswith("\n") or part == "":
-                    self._local.at_line_start = True
-                else:
-                    self._local.at_line_start = False
+                self._local.at_line_start = part.endswith("\n") or part == ""
             self._original.flush()
 
     def flush(self):
@@ -73,215 +79,316 @@ class _ThreadLocalStdout:
         return self._original.isatty()
 
 
-_saved_stdout = sys.stdout
-_thread_stdout = _ThreadLocalStdout(sys.stdout)
-sys.stdout = _thread_stdout
+def _set_label(label):
+    if isinstance(sys.stdout, _ThreadLocalStdout):
+        sys.stdout.set_label(label)
+
+
+def _clear_label():
+    if isinstance(sys.stdout, _ThreadLocalStdout):
+        sys.stdout.clear_label()
 
 
 def printBanner():
     print(colored("         ______  _____           ______", "yellow"))
     print(colored(" |      |______ |_____) |     | (_____ ", "yellow"))
     print(colored(" |_____ |______ |       |_____| ______)", "yellow"))
-    print(colored("                                v{0}".format(version), "cyan"))
-    sleep(0.5)
+    print(colored(f"                                v{version}", "cyan"))
 
 
 def discover_collectors():
-    collector_modules = []
-    for importer, modname, ispkg in pkgutil.iter_modules(collectors.__path__):
+    modules = []
+    for _, modname, ispkg in pkgutil.iter_modules(collectors.__path__):
         if modname.startswith("_"):
             continue
         try:
-            mod = importlib.import_module(f"collectors.{modname}")
-            if hasattr(mod, "init"):
-                collector_modules.append(mod)
-        except Exception as e:
-            print(colored(f"  \\__ Failed to load collector {modname}: {e}", "red"))
-    return collector_modules
+            module = importlib.import_module(f"collectors.{modname}")
+            if hasattr(module, "init"):
+                modules.append(module)
+        except Exception as exc:
+            print(colored(f"  \\__ Failed to load collector {modname}: {exc}", "red"))
+    return modules
 
 
 _collector_stats = {}
 _collector_lock = threading.Lock()
 
 
-def run_collector_sync(collector_mod, domain):
+def _collector_status(count, error, output):
+    """Turn a collector's own output into a summary status and short reason."""
+    text = (output or "").lower()
+    if error is not None:
+        return "ERROR", str(error)
+    if any(word in text for word in ("rate limit", "rate_limited", "429")):
+        return "RATE", "rate limited"
+    if any(word in text for word in (
+        "no api key", "api key configured", "credentials configured", "not configured",
+    )):
+        return "SKIP", "credentials missing"
+    if "timed out" in text:
+        return "TIME", "timed out"
+    if count:
+        if any(word in text for word in ("stopped at", "error", "failed", "http 4", "http 5")):
+            return "PARTIAL", "partial results"
+        return "OK", ""
+    if any(word in text for word in (
+        "error", "failed", "http 4", "http 5", "invalid", "unavailable",
+    )):
+        lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+        return "ERROR", (lines[-1] if lines else "failed")[:60]
+    return "EMPTY", "no results"
+
+
+def _collector_worker(collector_mod, domain, result_queue):
+    """Run one collector in a daemon thread; results go to a thread-safe queue."""
     name = collector_mod.__name__.split(".")[-1]
-    sys.stdout.set_label(name)
+    _set_label(name)
+    output = ""
     try:
         results = collector_mod.init(domain)
-        count = len(results) if results else 0
-        error = None
-    except Exception as e:
-        print(colored(f"  \\__ error: {e}", "red"))
-        count, results, error = 0, [], e
+        values = list(results) if isinstance(results, (list, set, tuple)) else []
+        if isinstance(sys.stdout, _ThreadLocalStdout):
+            output = sys.stdout.captured()
+        result_queue.put((name, values, None, output))
+    except Exception as exc:
+        print(colored(f"  \\__ error: {type(exc).__name__}", "red"))
+        if isinstance(sys.stdout, _ThreadLocalStdout):
+            output = sys.stdout.captured()
+        result_queue.put((name, [], exc, output))
     finally:
-        sys.stdout.clear_label()
-
-    with _collector_lock:
-        _collector_stats[name] = {"count": count, "error": error}
-
-    return list(results) if results else []
+        _clear_label()
 
 
-async def run_collectors_concurrent(domain, timeout):
+def run_collectors_concurrent(domain, timeout, collector_modules=None):
+    """Run collectors in parallel and stop waiting after `timeout` seconds.
+
+    Threads are daemons: a hung collector can no longer keep the process alive
+    after the deadline, which `Future.cancel()` on a thread pool never did.
+    """
     global _collector_stats
     _collector_stats = {}
 
-    collector_list = discover_collectors()
-    print(colored(f"  \\__ Running {len(collector_list)} collectors concurrently (timeout: {timeout}s)...", "cyan"))
+    modules = collector_modules if collector_modules is not None else discover_collectors()
+    print(colored(
+        f"  \\__ Running {len(modules)} collectors concurrently (timeout: {timeout}s)...",
+        "cyan",
+    ))
 
-    loop = asyncio.get_event_loop()
-    tasks = {}
-    for cm in collector_list:
-        fut = loop.run_in_executor(None, run_collector_sync, cm, domain)
-        tasks[cm.__name__.split(".")[-1]] = fut
+    result_queue = queue.Queue()
+    threads = {}
+    for module in modules:
+        name = module.__name__.split(".")[-1]
+        thread = threading.Thread(
+            target=_collector_worker,
+            args=(module, domain, result_queue),
+            name=f"collector-{name}",
+            daemon=True,
+        )
+        thread.start()
+        threads[name] = thread
 
-    all_subdomains = []
     deadline = time() + timeout
-    while tasks:
-        remaining = deadline - time()
-        if remaining <= 0:
+    all_subdomains = []
+    while threads and time() < deadline:
+        try:
+            name, values, error, output = result_queue.get(timeout=max(0.01, deadline - time()))
+        except queue.Empty:
             break
-        done, _ = await asyncio.wait(tasks.values(), timeout=remaining, return_when="FIRST_COMPLETED")
-        if not done:
-            break
-        for fut in done:
-            name = next(n for n, f in tasks.items() if f == fut)
-            del tasks[name]
-            try:
-                r = fut.result()
-                if isinstance(r, list):
-                    all_subdomains.extend(r)
-            except Exception:
-                pass
-            pending = len(tasks)
-            if pending > 0:
-                print(colored(f"    \\__ {name}: done ({pending} remaining)", "cyan"))
+        if name not in threads:
+            continue
+        del threads[name]
+        status, reason = _collector_status(len(values), error, output)
+        with _collector_lock:
+            _collector_stats[name] = {
+                "count": len(values), "error": error,
+                "status": status, "reason": reason,
+            }
+        if values:
+            all_subdomains.extend(values)
+        print(colored(f"    \\__ {name}: {status} ({len(threads)} remaining)", "cyan"))
 
-    if tasks:
-        for fut in tasks.values():
-            fut.cancel()
-        for name in list(tasks):
-            with _collector_lock:
-                _collector_stats[name] = {"count": 0, "error": "timed out"}
-        print(colored(f"    \\__ {len(tasks)} collectors timed out after {timeout}s and were skipped", "red"))
+    for name in threads:
+        with _collector_lock:
+            _collector_stats[name] = {
+                "count": 0, "error": "timed out",
+                "status": "TIME", "reason": f">{timeout}s",
+            }
 
     print()
-    # Print summary table in module order
     if _collector_stats:
         print(colored("  \\__ Collector Summary:", "cyan"))
-        found_any = [(n, s["count"]) for n, s in _collector_stats.items() if s["error"] is None and s["count"] > 0]
-        found_none = [n for n, s in _collector_stats.items() if s["error"] is None and s["count"] == 0]
-        failed = [(n, s["error"]) for n, s in _collector_stats.items() if s["error"] is not None]
-        for name, count in found_any:
-            print(f"      {colored('OK', 'green'):>6}  {name:<20} {colored(str(count), 'yellow'):>5} subdomains")
-        for name in found_none:
-            print(f"      {colored('--', 'yellow'):>6}  {name:<20} {colored('0', 'red'):>5} subdomains")
-        for name, error in failed:
-            print(f"      {colored('!!', 'red'):>6}  {name:<20} {colored(str(error), 'red'):>5}")
+        tones = {
+            "OK": "green", "PARTIAL": "yellow", "SKIP": "yellow", "EMPTY": "cyan",
+            "RATE": "magenta", "TIME": "red", "ERROR": "red",
+        }
+        for name in sorted(_collector_stats):
+            stats = _collector_stats[name]
+            status = stats.get("status", "ERROR")
+            detail = stats.get("reason") or str(stats.get("error") or "")
+            status_text = colored(f"{status:<5}", tones[status])
+            count_text = colored(f"{stats['count']:>5}", "yellow" if stats["count"] else "red")
+            reason_text = colored(detail, tones[status]) if detail else ""
+            print(f"      {status_text}  {name:<20} {count_text} subdomains  {reason_text}")
+        print(colored(
+            "  SKIP = needs credentials (config.ini) · RATE = API rate limit · "
+            "TIME = exceeded --collector-timeout", "cyan",
+        ))
 
     return all_subdomains
 
 
-if __name__ == "__main__":
-    parser = ArgumentParser(prog="lepus.py", description="Infrastructure OSINT")
-    parser.add_argument("domain", help="domain to search")
-    parser.add_argument("-w", "--wordlist", action="store", dest="wordlist", help="wordlist with subdomains", type=FileType("r"))
-    parser.add_argument("-hw", "--hide-wildcards", action="store_true", dest="hideWildcards", help="hide wildcard resolutions", default=False)
-    parser.add_argument("-t", "--threads", action="store", dest="threads", help="number of threads [default is 200]", type=int, default=200)
-    parser.add_argument("-nc", "--no-collectors", action="store_true", dest="noCollectors", help="skip passive subdomain enumeration", default=False)
-    parser.add_argument("--collector-timeout", action="store", dest="collector_timeout", help="max seconds to wait for all collectors [default is 300]", type=int, default=300)
-    parser.add_argument("-zt", "--zone-transfer", action="store_true", dest="zoneTransfer", help="attempt to zone transfer from identified name servers", default=False)
-    parser.add_argument("--permutate", action="store_true", dest="permutate", help="perform permutations on resolved domains", default=False)
-    parser.add_argument("-pw", "--permutation-wordlist", dest="permutation_wordlist", help="wordlist to perform permutations with [default is lists/words.txt]", type=FileType("r"), default="lists/words.txt")
-    parser.add_argument("--reverse", action="store_true", dest="reverse", help="perform reverse dns lookups on resolved public IP addresses", default=False)
-    parser.add_argument("-ripe", "--ripe", action="store_true", dest="ripe", help="query ripe database with the 2nd level domain for networks to be used for reverse lookups", default=False)
-    parser.add_argument("-r", "--ranges", action="store", dest="ranges", help="comma separated ip ranges to perform reverse dns lookups on", type=str, default=None)
-    parser.add_argument("-or", "--only-ranges", action="store_true", dest="only_ranges", help="use only ranges provided with -r or -ripe and not all previously identified IPs", default=False)
-    parser.add_argument("--portscan", action="store_true", dest="portscan", help="scan resolved public IP addresses for open ports", default=False)
-    parser.add_argument("-p", "--ports", action="store", dest="ports", help="set of ports to be used by the portscan module [default is medium]", type=str)
-    parser.add_argument("--takeover", action="store_true", dest="takeover", help="check identified hosts for potential subdomain take-overs", default=False)
-    parser.add_argument("--tech-profile", action="store_true", dest="tech_profile", help="perform technology profiling on resolved domains", default=False)
-    parser.add_argument("--vuln-scan", action="store_true", dest="vuln_scan", help="perform vulnerability scanning on resolved domains", default=False)
-    parser.add_argument("--interesting", action="store_true", dest="interesting", help="detect interesting subdomains", default=False)
-    parser.add_argument("--sensitive-scan", action="store_true", dest="sensitive_scan", help="scan for sensitive files", default=False)
-    parser.add_argument("--dir-brute", action="store_true", dest="dir_brute", help="perform directory and file brute-forcing", default=False)
-    parser.add_argument("--intelligence", action="store_true", dest="intelligence", help="run intelligence module to correlate findings", default=False)
-    parser.add_argument("--markovify", action="store_true", dest="markovify", help="use markov chains to identify more subdomains", default=False)
-    parser.add_argument("-ms", "--markov-state", action="store", dest="markov_state", help="markov state size [default is 3]", type=int, default=3)
-    parser.add_argument("-ml", "--markov-length", action="store", dest="markov_length", help="max length of markov substitutions [default is 5]", type=int, default=5)
-    parser.add_argument("-mq", "--markov-quantity", action="store", dest="markov_quantity", help="max quantity of markov results per candidate length [default is 5]", type=int, default=5)
-    parser.add_argument("-f", "--flush", action="store_true", dest="doFlush", help="purge all records of the specified domain from the database", default=False)
-    parser.add_argument("--json-report", action="store_true", dest="json_report", help="generate JSON report", default=False)
-    parser.add_argument("--html-report", action="store_true", dest="html_report", help="generate HTML report", default=False)
-    parser.add_argument("--diff", action="store_true", dest="diff", help="show changes compared to previous scan", default=False)
-    parser.add_argument("--telegram-token", action="store", dest="telegram_token", help="Telegram bot token for notifications", default=None)
-    parser.add_argument("--telegram-chat", action="store", dest="telegram_chat_id", help="Telegram chat ID for notifications", default=None)
-    parser.add_argument("--slack-token", action="store", dest="slack_token", help="Slack API token for notifications", default=None)
-    parser.add_argument("--slack-channel", action="store", dest="slack_channel", help="Slack channel for notifications", default=None)
-    parser.add_argument("-v", "--version", action="version", version="Lepus v{0}".format(version))
-    args = parser.parse_args()
+def print_tool_preflight():
+    print(colored("\n[*]-External tool preflight:", "yellow"))
+    for entry in utilities.MiscHelpers.tool_preflight():
+        state = colored("available", "green") if entry["available"] else colored("missing", "red")
+        print(f"  \\__ {entry['tool']:<10} {state:<10} enables {entry['feature']}")
+    print(colored("  Built-in modules need no external tools.", "cyan"))
 
+
+def print_dashboard(db, domain, scan_start, diff):
+    """Compact end-of-run dashboard - the CLI counterpart of the HTML report."""
+    counts = {
+        "resolved": db.query(utilities.DatabaseHelpers.Resolution).filter(
+            utilities.DatabaseHelpers.Resolution.domain == domain,
+            utilities.DatabaseHelpers.Resolution.timestamp >= scan_start,
+        ).count(),
+        "ports": db.query(utilities.DatabaseHelpers.OpenPort).filter(
+            utilities.DatabaseHelpers.OpenPort.domain == domain,
+            utilities.DatabaseHelpers.OpenPort.timestamp >= scan_start,
+        ).count(),
+        "takeovers": db.query(utilities.DatabaseHelpers.Takeover).filter(
+            utilities.DatabaseHelpers.Takeover.domain == domain,
+            utilities.DatabaseHelpers.Takeover.timestamp >= scan_start,
+        ).count(),
+        "vulnerabilities": db.query(utilities.DatabaseHelpers.Vulnerability).filter(
+            utilities.DatabaseHelpers.Vulnerability.domain == domain,
+            utilities.DatabaseHelpers.Vulnerability.timestamp >= scan_start,
+        ).count(),
+    }
+    risk = "CRITICAL" if counts["takeovers"] or counts["vulnerabilities"] else (
+        "ELEVATED" if counts["ports"] else "LOW"
+    )
+    risk_color = "red" if risk == "CRITICAL" else ("yellow" if risk == "ELEVATED" else "green")
+    print(colored(f"\n┌─ Scan summary — {domain}", "yellow"))
+    print(colored(f"│ Risk posture: {risk}", risk_color))
+    print(colored(
+        f"│ Resolved {counts['resolved']}   Ports {counts['ports']}   "
+        f"Takeovers {counts['takeovers']}   Vulns {counts['vulnerabilities']}",
+        "cyan",
+    ))
+    print(colored(f"│ Changes: {len(diff['lines'])}   Reports: findings/{domain}/", "cyan"))
+    print(colored("└────────────────────────────────────────", "yellow"))
+
+
+def build_parser():
+    parser = ArgumentParser(prog="lepus.py", description="Infrastructure OSINT")
+    parser.add_argument("domain", help="domain to search (bare domain, e.g. example.com)")
+    parser.add_argument("-w", "--wordlist", dest="wordlist", type=FileType("r"), help="wordlist with subdomains")
+    parser.add_argument("-hw", "--hide-wildcards", action="store_true", dest="hideWildcards", help="hide wildcard resolutions", default=False)
+    parser.add_argument("-t", "--threads", dest="threads", type=int, help="number of threads [default: 200]", default=200)
+    parser.add_argument("-nc", "--no-collectors", action="store_true", dest="noCollectors", help="skip passive subdomain enumeration", default=False)
+    parser.add_argument("--collector-timeout", dest="collector_timeout", type=int, help="max seconds to wait for collectors [default: 300]", default=300)
+    parser.add_argument("-zt", "--zone-transfer", action="store_true", dest="zoneTransfer", help="attempt a zone transfer", default=False)
+    parser.add_argument("--permutate", action="store_true", dest="permutate", help="generate permutations of known subdomains", default=False)
+    parser.add_argument("-pw", "--permutation-wordlist", dest="permutation_wordlist", type=FileType("r"), default=None, help="wordlist for permutations [default: lists/words.txt]")
+    parser.add_argument("--reverse", action="store_true", dest="reverse", help="reverse DNS on resolved public IPs", default=False)
+    parser.add_argument("-ripe", "--ripe", action="store_true", dest="ripe", help="query RIPE for network ranges", default=False)
+    parser.add_argument("-r", "--ranges", dest="ranges", help="comma-separated CIDRs for reverse lookups", default=None)
+    parser.add_argument("-or", "--only-ranges", action="store_true", dest="only_ranges", help="use only -r/-ripe ranges", default=False)
+    parser.add_argument("--portscan", action="store_true", dest="portscan", help="scan resolved IPs for open ports", default=False)
+    parser.add_argument("-p", "--ports", dest="ports", help="ports set (small|medium|large|huge|comma list)")
+    parser.add_argument("--takeover", action="store_true", dest="takeover", help="check for subdomain takeovers", default=False)
+    parser.add_argument("--tech-profile", action="store_true", dest="tech_profile", help="fingerprint technologies", default=False)
+    parser.add_argument("--vuln-scan", action="store_true", dest="vuln_scan", help="run Nuclei against resolved hosts", default=False)
+    parser.add_argument("--nuclei-timeout", dest="nuclei_timeout", type=int, help="Nuclei timeout in seconds [default: 600]", default=600)
+    parser.add_argument("--interesting", action="store_true", dest="interesting", help="flag interesting subdomains", default=False)
+    parser.add_argument("--sensitive-scan", action="store_true", dest="sensitive_scan", help="scan for exposed sensitive files", default=False)
+    parser.add_argument("--dir-brute", action="store_true", dest="dir_brute", help="content discovery with ffuf", default=False)
+    parser.add_argument("--intelligence", action="store_true", dest="intelligence", help="correlate findings with CISA KEV", default=False)
+    parser.add_argument("--markovify", action="store_true", dest="markovify", help="generate candidates with Markov chains", default=False)
+    parser.add_argument("-ms", "--markov-state", dest="markov_state", type=int, default=3, help="Markov state size [default: 3]")
+    parser.add_argument("-ml", "--markov-length", dest="markov_length", type=int, default=5, help="max Markov substitution length [default: 5]")
+    parser.add_argument("-mq", "--markov-quantity", dest="markov_quantity", type=int, default=5, help="max candidates per length [default: 5]")
+    parser.add_argument("-f", "--flush", action="store_true", dest="doFlush", help="purge this domain from the database and exit", default=False)
+    parser.add_argument("--json-report", action="store_true", dest="json_report", help="write a JSON report", default=False)
+    parser.add_argument("--html-report", action="store_true", dest="html_report", help="write an HTML report", default=False)
+    parser.add_argument("--diff", action="store_true", dest="diff", help="show changes since the previous scan", default=False)
+    parser.add_argument("--tools-check", action="store_true", dest="tools_check", help="list external tools and exit", default=False)
+    parser.add_argument("--telegram-token", dest="telegram_token", help="Telegram bot token (or LEPUS_TELEGRAM_TOKEN)")
+    parser.add_argument("--telegram-chat", dest="telegram_chat_id", help="Telegram chat ID (or LEPUS_TELEGRAM_CHAT)")
+    parser.add_argument("--slack-token", dest="slack_token", help="Slack bot token (or LEPUS_SLACK_TOKEN)")
+    parser.add_argument("--slack-channel", dest="slack_channel", help="Slack channel (or LEPUS_SLACK_CHANNEL)")
+    parser.add_argument("--no-notify", action="store_true", dest="no_notify", help="suppress end-of-scan notifications", default=False)
+    parser.add_argument("-v", "--version", action="version", version=f"Lepus v{version}")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if not utilities.MiscHelpers.checkArgumentValidity(parser, args):
-        exit(1)
+        return 1
 
     printBanner()
+    if args.tools_check:
+        print_tool_preflight()
+        return 0
+
+    original_stdout = sys.stdout
+    sys.stdout = _ThreadLocalStdout(original_stdout)
+    old_resolved = []
     db = utilities.DatabaseHelpers.init()
 
-    if args.doFlush:
-        utilities.MiscHelpers.purgeOldFindings(db, args.domain)
-        print("{0} {1} {2}".format(colored("\n[*]-Flushed", "yellow"), colored(args.domain, "cyan"), colored("from the database", "yellow")))
-        exit(0)
-
-    print("{0} {1}".format(colored("\n[*]-Running against:", "yellow"), colored(args.domain, "cyan")))
-
-    old_resolved, old_unresolved, old_takeovers = utilities.MiscHelpers.loadOldFindings(db, args.domain)
-    utilities.MiscHelpers.purgeOldFindings(db, args.domain)
-
     try:
+        if args.doFlush:
+            utilities.MiscHelpers.purgeOldFindings(db, args.domain)
+            print(colored(f"\n[*]-Flushed {args.domain} from the database", "yellow"))
+            return 0
+
+        print(colored(f"\n[*]-Running against: {args.domain}", "yellow"))
+        old_resolved, old_unresolved, old_takeovers = utilities.MiscHelpers.loadOldFindings(db, args.domain)
+        utilities.MiscHelpers.purgeOldFindings(db, args.domain)
+        scan_start = int(time())
+
         utilities.ScanHelpers.retrieveDNSRecords(db, args.domain)
 
-        zt_subdomains = None
-        if args.zoneTransfer:
-            zt_subdomains = utilities.ScanHelpers.zoneTransfer(db, args.domain)
-
+        zt_subdomains = (
+            utilities.ScanHelpers.zoneTransfer(db, args.domain) if args.zoneTransfer else None
+        )
         collector_subdomains = None
         if not args.noCollectors:
             print()
-            collector_subdomains = asyncio.run(run_collectors_concurrent(args.domain, args.collector_timeout))
-            print(colored(f"  \\__ Total unique subdomains from collectors: {len(set(collector_subdomains))}", "green"))
+            collector_subdomains = run_collectors_concurrent(
+                args.domain, args.collector_timeout
+            )
+            print(colored(
+                f"  \\__ Total unique subdomains from collectors: {len(set(collector_subdomains))}",
+                "green",
+            ))
 
-        wordlist_subdomains = None
-        if args.wordlist:
-            wordlist_subdomains = utilities.MiscHelpers.loadWordlist(args.domain, args.wordlist)
-
+        wordlist_subdomains = (
+            utilities.MiscHelpers.loadWordlist(args.domain, args.wordlist)
+            if args.wordlist else None
+        )
         findings = utilities.MiscHelpers.cleanupFindings(
             args.domain, old_resolved, old_unresolved,
-            zt_subdomains, collector_subdomains, wordlist_subdomains
+            zt_subdomains, collector_subdomains, wordlist_subdomains,
         )
-
-        del old_unresolved
-        del zt_subdomains
-        del collector_subdomains
-        del wordlist_subdomains
+        del zt_subdomains, collector_subdomains, wordlist_subdomains
 
         if findings:
             if len(findings) > 20000:
-                print(colored(f"\n[!] WARNING: {len(findings)} candidate hostnames collected. A scan this large takes a long time to resolve.", "red"))
-                print(colored("    If this looks wrong (e.g. junk from a misbehaving data source such as a bad subfinder", "red"))
-                print(colored("    config), re-run with -nc / --no-collectors and clean up the offending source.", "red"))
+                print(colored(f"\n[!] WARNING: {len(findings)} candidate hostnames collected. This run will take a long time.", "red"))
+                print(colored("    Diagnose a noisy source by re-running with -nc / --no-collectors.", "red"))
 
             utilities.ScanHelpers.identifyWildcards(db, findings, args.domain, args.threads)
             utilities.ScanHelpers.massResolve(db, findings, args.domain, args.hideWildcards, args.threads)
-
             del findings
 
             if args.permutate:
-                submodules.Permutations.init(db, args.domain, args.permutation_wordlist, args.hideWildcards, args.threads)
-
+                submodules.Permutations.init(db, args.domain, args.permutation_wordlist or "lists/words.txt", args.hideWildcards, args.threads)
             if args.reverse:
                 submodules.ReverseLookups.init(db, args.domain, args.ripe, args.ranges, args.only_ranges, args.threads)
-
             if args.markovify:
                 submodules.Markov.init(db, args.domain, args.markov_state, args.markov_length, args.markov_quantity, args.hideWildcards, args.threads)
 
@@ -289,60 +396,59 @@ if __name__ == "__main__":
 
             if args.portscan:
                 submodules.PortScan.init(db, args.domain, args.ports, args.threads)
-
             if args.takeover:
                 submodules.TakeOver.init(db, args.domain, old_takeovers, args.threads)
-
             if args.tech_profile:
                 submodules.TechnologyProfiler.init(db, args.domain, args.threads)
-
             if args.vuln_scan:
-                submodules.VulnerabilityScanner.init(db, args.domain)
-
+                submodules.VulnerabilityScanner.init(db, args.domain, args.nuclei_timeout)
             if args.interesting:
                 submodules.InterestingSubdomainDetector.init(db, args.domain)
-
             if args.sensitive_scan:
                 asyncio.run(submodules.SensitiveFileScanner.init(db, args.domain))
-
             if args.dir_brute:
                 submodules.DirectoryBruteforcer.init(db, args.domain)
-
             if args.intelligence:
-                submodules.Intelligence.init(args.domain)
+                submodules.Intelligence.init(db, args.domain)
 
             if args.json_report:
                 utilities.Reporting.generate_json_report(db, args.domain)
-
             if args.html_report:
                 utilities.Reporting.generate_html_report(db, args.domain)
 
         utilities.MiscHelpers.exportFindings(db, args.domain, old_resolved, False)
 
-        scan_timestamp = int(time())
-        new_res, new_ports, new_tkos = utilities.MiscHelpers.compute_scan_diff(db, args.domain, scan_timestamp)
+        diff = utilities.MiscHelpers.compute_scan_diff(db, args.domain, scan_start)
+        print_dashboard(db, args.domain, scan_start, diff)
 
         if args.diff:
             print(colored("\n[*]-Scan Changes Since Last Run:", "yellow"))
-            if new_res:
-                for item in new_res:
-                    print(colored(item, "green"))
-            if new_ports:
-                for item in new_ports:
-                    print(colored(item, "green"))
-            if new_tkos:
-                for item in new_tkos:
-                    print(colored(item, "red"))
-            if not new_res and not new_ports and not new_tkos:
-                print(colored("  \\__ No changes detected.", "cyan"))
+            for line in diff["lines"]:
+                color = "green" if line.strip().startswith("+") else (
+                    "red" if line.strip().startswith("-") else "cyan"
+                )
+                print(colored(line, color))
 
-        if new_tkos and args.telegram_token and args.telegram_chat_id:
-            text = f"*Lepus Alert: New Takeover Vulnerabilities for {args.domain}*\n\n"
-            for t in new_tkos:
-                text += f"{t}\n"
-            utilities.MiscHelpers.telegram_notification(args.telegram_token, args.telegram_chat_id, text)
+        credentials = utilities.MiscHelpers.get_notification_credentials(args)
+        configured = any(credentials.values())
+        if configured and not args.no_notify:
+            if diff["new_takeovers"]:
+                alert = f"Lepus alert: new potential takeovers for {args.domain}\n" + "\n".join(diff["new_takeovers"])
+                utilities.MiscHelpers.send_notification(args, alert)
+            summary = utilities.MiscHelpers.build_scan_summary(db, args.domain, scan_start, diff)
+            utilities.MiscHelpers.send_notification(args, summary)
+        return 0
 
     except KeyboardInterrupt:
-        print(colored("\n[*]-Received keyboard interrupt! Shutting down...", "red"))
+        print(colored("\n[*]-Interrupted! Exporting what has been found so far...", "red"))
         utilities.MiscHelpers.exportFindings(db, args.domain, old_resolved, True)
-        exit(-1)
+        return 130
+    except Exception as exc:
+        print(colored(f"\n[!]-Scan failed: {type(exc).__name__}: {exc}", "red"))
+        return 1
+    finally:
+        sys.stdout = original_stdout
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,5 @@
 from time import time
+from os import environ
 from tqdm import tqdm
 from gc import collect
 from re import findall
@@ -974,8 +975,14 @@ def init(db, domain, old_takeovers, threads):
 
 	parser = RawConfigParser()
 	parser.read("config.ini")
-	SLACK_LEGACY_TOKEN = parser.get("Slack", "SLACK_LEGACY_TOKEN")
-	SLACK_CHANNEL = parser.get("Slack", "SLACK_CHANNEL")
+	SLACK_LEGACY_TOKEN = (
+		parser.get("Slack", "SLACK_LEGACY_TOKEN", fallback="")
+		or environ.get("LEPUS_SLACK_TOKEN", "")
+	)
+	SLACK_CHANNEL = (
+		parser.get("Slack", "SLACK_CHANNEL", fallback="")
+		or environ.get("LEPUS_SLACK_CHANNEL", "")
+	)
 
 	if SLACK_LEGACY_TOKEN and SLACK_CHANNEL:
 		notify = True
